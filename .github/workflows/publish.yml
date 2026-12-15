@@ -27,7 +27,9 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # DroidDeck's test jobs can fail on GitHub's runners (package mirrors, host features) after the APK compiled,
+    # so a run counts when its Compile APK job succeeded.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -40,10 +42,22 @@ jobs:
           set -euo pipefail
           run="$RUN_ID"
           if [ -z "$run" ]; then
-            run=$(gh run list --workflow build.yml --branch "$BUILD_BRANCH" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            for candidate in $(gh run list --workflow build.yml --branch "$BUILD_BRANCH" --status completed --limit 20 --json databaseId --jq '.[].databaseId'); do
+              if gh run view "$candidate" --json jobs --jq '.jobs[] | select(.name == "Compile APK") | .conclusion' | grep -qx success; then
+                run=$candidate
+                break
+              fi
+            done
           fi
-          [ -n "$run" ] || { echo "::error::no successful Build APK run on $BUILD_BRANCH"; exit 1; }
-          read -r number sha < <(gh run view "$run" --json number,headSha --jq '"\(.number) \(.headSha)"')
+          [ -n "$run" ] || { echo "::error::no Build APK run on $BUILD_BRANCH compiled an APK"; exit 1; }
+          compiled=$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "Compile APK") | .conclusion')
+          if [ "$compiled" != success ]; then
+            echo "::notice::Build APK run $run did not compile an APK ($compiled); nothing to publish."
+            echo "NOTHING=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          read -r number sha conclusion < <(gh run view "$run" --json number,headSha,conclusion --jq '"\(.number) \(.headSha) \(.conclusion)"')
+          echo "CONCLUSION=$conclusion" >> "$GITHUB_ENV"
           marker=$(gh api "repos/$GH_REPO/contents/.gyro-build?ref=$sha" --jq .content | base64 -d)
           version=$(cut -d' ' -f1 <<<"$marker")
           {
@@ -57,7 +71,9 @@ jobs:
       - name: Already published?
         id: exists
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if [ "${NOTHING:-}" = true ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "$TAG is published already."
           fi
@@ -82,6 +98,10 @@ jobs:
             echo "Signed with DroidDeck's public test key, so it installs over another test-key build of DroidDeck with data kept."
             echo "Settings: Controller > Device settings > Gyro source and Controller gyro axes."
             echo
+            if [ "$CONCLUSION" != success ]; then
+              echo "The APK compiled, but some of DroidDeck's own test jobs failed in this run ($CONCLUSION). See the run for details."
+              echo
+            fi
             echo "SHA-256: \`$sum\`"
             echo
             echo "Built by [Build APK run $RUN](https://github.com/$GH_REPO/actions/runs/$RUN) from \`${SHA:0:7}\`."
