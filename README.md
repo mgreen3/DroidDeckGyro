@@ -28,7 +28,7 @@ build can be installed over it later with data kept.
 
 ## How the builds are made
 
-`main` holds only this README, `gyro/gyro.patch` and the workflows:
+`gyro-tools` (the default branch) holds only this README, `gyro/gyro.patch` and the workflows. `main` is an untouched copy of DroidDeck from when the fork was made.
 
 - **Sync DroidDeck + gyro patch** (daily, or by hand with any DroidDeck tag or branch): applies the patch to the newest
   DroidDeck release, commits the result to the `gyro` branch and starts DroidDeck's own Build APK there. If the patch no
