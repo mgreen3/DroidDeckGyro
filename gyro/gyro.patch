@@ -1,0 +1,281 @@
+diff --git a/app/src/main/java/com/droiddeck/launcher/input/ControllerGyro.kt b/app/src/main/java/com/droiddeck/launcher/input/ControllerGyro.kt
+new file mode 100644
+index 0000000..57a289c
+--- /dev/null
++++ b/app/src/main/java/com/droiddeck/launcher/input/ControllerGyro.kt
+@@ -0,0 +1,124 @@
++package com.droiddeck.launcher.input
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorManager
++import android.os.Build
++import android.util.Log
++import android.view.InputDevice
++import com.droiddeck.launcher.session.SessionState
++
++object ControllerGyro {
++    enum class Source(val key: String) { AUTO("auto"), CONTROLLER("controller"), HANDHELD("handheld") }
++
++    enum class Layout(val key: String) { AUTO("auto"), PLAYSTATION("playstation"), NINTENDO("nintendo") }
++
++    class Reader internal constructor(
++        val deviceId: Int,
++        val name: String,
++        val sensors: SensorManager,
++        val gyroscope: Sensor,
++        val accelerometer: Sensor?,
++        val layout: Layout,
++    ) {
++        private val deck = FloatArray(3)
++
++        /** Converts a controller reading to the Deck pad's frame: x right, y away from the player, z up. */
++        fun toDeck(values: FloatArray): FloatArray {
++            val x = values[0]
++            val y = values[1]
++            val z = values[2]
++            if (layout == Layout.NINTENDO) {
++                // hid-nintendo: x toward the triggers, y to the left, z up out of the face
++                deck[0] = -y; deck[1] = x; deck[2] = z
++            } else {
++                // hid-playstation (and SDL): x right, y up out of the face, z toward the player
++                deck[0] = x; deck[1] = -z; deck[2] = y
++            }
++            return deck
++        }
++    }
++
++    class Pick(val reader: Reader?, val handheld: Boolean)
++
++    private const val TAG = "ControllerGyro"
++    private const val PREFS = "controller_gyro"
++    private const val NINTENDO_VENDOR = 0x057E
++    private val logged = HashSet<Int>()
++    private val withoutGyro = HashSet<Int>()
++
++    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++    fun source(context: Context): Source =
++        prefs(context).getString("source", null).let { key -> Source.values().firstOrNull { it.key == key } } ?: Source.AUTO
++
++    fun setSource(context: Context, source: Source) = prefs(context).edit().putString("source", source.key).apply()
++
++    fun layout(context: Context): Layout =
++        prefs(context).getString("layout", null).let { key -> Layout.values().firstOrNull { it.key == key } } ?: Layout.AUTO
++
++    fun setLayout(context: Context, layout: Layout) = prefs(context).edit().putString("layout", layout.key).apply()
++
++    /** Player 1's controller when it has a gyro, else the first connected controller that has one. */
++    fun pick(context: Context, current: Reader?): Pick {
++        val source = source(context)
++        if (source == Source.HANDHELD || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return Pick(null, true)
++        val layout = layout(context)
++        val playerOne = SessionState.padBridge?.playerOneDevice() ?: PadBridge.NO_CONTROLLER
++        if (current != null) {
++            val device = InputDevice.getDevice(current.deviceId)
++            val playerOneLacksGyro = playerOne == PadBridge.NO_CONTROLLER || playerOne in withoutGyro
++            if (device != null && current.layout == resolve(layout, device) && (playerOne == current.deviceId || playerOneLacksGyro))
++                return Pick(current, false)
++        }
++        val reader = candidates(playerOne).firstNotNullOfOrNull { open(it, layout) }
++        if (reader != null && current != null && reader.deviceId == current.deviceId && reader.layout == current.layout)
++            return Pick(current, false)
++        return Pick(reader, reader == null && source == Source.AUTO)
++    }
++
++    /** Names of the connected controllers whose gyro Android exposes. */
++    fun describe(): List<String> {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptyList()
++        return InputDevice.getDeviceIds().toList().mapNotNull { id ->
++            val device = InputDevice.getDevice(id)?.takeIf { isController(it) } ?: return@mapNotNull null
++            val sensors = runCatching { device.sensorManager }.getOrNull() ?: return@mapNotNull null
++            if (sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null) device.name else null
++        }
++    }
++
++    private fun candidates(playerOne: Int): List<Int> {
++        val ids = InputDevice.getDeviceIds().toList()
++        return if (playerOne != PadBridge.NO_CONTROLLER && playerOne in ids) listOf(playerOne) + (ids - playerOne) else ids
++    }
++
++    private fun isController(device: InputDevice): Boolean {
++        if (device.isVirtual) return false
++        val sources = device.sources
++        return sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
++            sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
++    }
++
++    private fun resolve(layout: Layout, device: InputDevice?): Layout = when {
++        layout != Layout.AUTO -> layout
++        device?.vendorId == NINTENDO_VENDOR -> Layout.NINTENDO
++        else -> Layout.PLAYSTATION
++    }
++
++    private fun open(id: Int, layout: Layout): Reader? {
++        if (id in withoutGyro || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
++        val device = InputDevice.getDevice(id)?.takeIf { isController(it) } ?: return null
++        val sensors = runCatching { device.sensorManager }.getOrNull()
++        val gyroscope = sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
++        val accelerometer = sensors?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
++        if (logged.add(id)) {
++            Log.i(TAG, "\"${device.name}\" (%04x:%04x, id $id): gyro ${if (gyroscope != null) "yes" else "no"}, accelerometer ${if (accelerometer != null) "yes" else "no"}"
++                .format(device.vendorId, device.productId))
++        }
++        if (sensors == null || gyroscope == null) {
++            withoutGyro.add(id)
++            return null
++        }
++        return Reader(id, device.name, sensors, gyroscope, accelerometer, resolve(layout, device))
++    }
++}
+diff --git a/app/src/main/java/com/droiddeck/launcher/input/PadBridge.java b/app/src/main/java/com/droiddeck/launcher/input/PadBridge.java
+index ae5ffde..5628726 100644
+--- a/app/src/main/java/com/droiddeck/launcher/input/PadBridge.java
++++ b/app/src/main/java/com/droiddeck/launcher/input/PadBridge.java
+@@ -195,6 +195,10 @@ public final class PadBridge {
+         return firstSlot;
+     }
+ 
++    public synchronized int playerOneDevice() {
++        return owners[0];
++    }
++
+     private void resetBuiltin() {
+         homeGuidePressed = false;
+         clearBackQamWrites();
+diff --git a/app/src/main/java/com/droiddeck/launcher/input/PadMotion.kt b/app/src/main/java/com/droiddeck/launcher/input/PadMotion.kt
+index dd98df2..d1b4048 100644
+--- a/app/src/main/java/com/droiddeck/launcher/input/PadMotion.kt
++++ b/app/src/main/java/com/droiddeck/launcher/input/PadMotion.kt
+@@ -23,6 +23,8 @@ class PadMotion(private val context: Context, private val rotation: () -> Int) :
+     private var idlePolls = 0
+     private var turn = Surface.ROTATION_0
+     private var turnAt = 0L
++    private var controller: ControllerGyro.Reader? = null
++    private var readingFrom: SensorManager? = null
+ 
+     fun start() {
+         if (thread != null || sensors == null) return
+@@ -51,7 +53,9 @@ class PadMotion(private val context: Context, private val rotation: () -> Int) :
+         thread = null
+         active = false
+         Handler(worker.looper).post {
+-            sensors?.unregisterListener(this)
++            readingFrom?.unregisterListener(this)
++            readingFrom = null
++            controller = null
+             reading = false
+             idlePolls = 0
+             still()
+@@ -65,24 +69,38 @@ class PadMotion(private val context: Context, private val rotation: () -> Int) :
+             touch != null && touch.plugged && touch.gyroRequested && touch.motionEnabled
+         idlePolls = if (wanted) 0 else idlePolls + 1
+         val period = if (inSteamUi()) MENU_SAMPLING_US else SAMPLING_US
+-        if (wanted && (!reading || period != samplingUs)) {
+-            if (reading) sensors?.unregisterListener(this)
++        val pick = ControllerGyro.pick(context, controller)
++        val manager = pick.reader?.sensors ?: sensors.takeIf { pick.handheld }
++        val wantedSensors = pick.reader?.let { listOfNotNull(it.gyroscope, it.accelerometer) }
++            ?: if (pick.handheld) listOfNotNull(gyroscope, accelerometer) else emptyList()
++        if (pick.reader !== controller || reading && readingFrom !== manager) {
++            if (reading) {
++                readingFrom?.unregisterListener(this)
++                reading = false
++                still()
++            }
++            controller = pick.reader
++            Log.i(TAG, "pad motion: from ${pick.reader?.let { "\"${it.name}\" (${it.layout.key} axes)" } ?: if (pick.handheld) "the handheld" else "nothing"}")
++        }
++        if (wanted && wantedSensors.isNotEmpty() && (!reading || period != samplingUs)) {
++            if (reading) readingFrom?.unregisterListener(this)
+             turnAt = 0L
+-            val registered = listOfNotNull(gyroscope, accelerometer).all { sensors?.registerListener(this, it, period, handler) == true }
++            readingFrom = manager
++            val registered = wantedSensors.all { manager?.registerListener(this, it, period, handler) == true }
+             if (registered) {
+                 reading = true
+                 samplingUs = period
+                 Log.i(TAG, "pad motion: reading at ${1_000_000 / period} Hz")
+             } else {
+                 // a half-registered pair stays off, so the next poll registers both again
+-                sensors?.unregisterListener(this)
++                manager?.unregisterListener(this)
+                 reading = false
+                 still()
+                 Log.w(TAG, "pad motion: could not read at ${1_000_000 / period} Hz; retrying")
+             }
+         } else if (reading && idlePolls >= 2) {
+             reading = false
+-            sensors?.unregisterListener(this)
++            readingFrom?.unregisterListener(this)
+             still()
+             Log.i(TAG, "pad motion: paused, the client wants none")
+         }
+@@ -100,6 +118,19 @@ class PadMotion(private val context: Context, private val rotation: () -> Int) :
+ 
+     override fun onSensorChanged(event: SensorEvent) {
+         if (!active) return
++        val reader = controller
++        if (reader != null) {
++            val (target, scale) = when (event.sensor.type) {
++                Sensor.TYPE_GYROSCOPE -> gyro to GYRO_COUNTS_PER_RAD_S
++                Sensor.TYPE_ACCELEROMETER -> accel to ACCEL_COUNTS_PER_M_S2
++                else -> return
++            }
++            val deck = reader.toDeck(event.values)
++            for (i in 0..2) target[i] = counts(deck[i] * scale)
++            FakeInputWriter.writeMotion(SLOT, accel, gyro)
++            SteamTouchDevice.current?.setMotion(accel, gyro)
++            return
++        }
+         val values = event.values
+         if (event.timestamp - turnAt > ROTATION_REFRESH_NS) {
+             turn = rotation()
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/ControllerGyroSettings.kt b/app/src/main/java/com/droiddeck/launcher/ui/ControllerGyroSettings.kt
+new file mode 100644
+index 0000000..e0d18cb
+--- /dev/null
++++ b/app/src/main/java/com/droiddeck/launcher/ui/ControllerGyroSettings.kt
+@@ -0,0 +1,30 @@
++package com.droiddeck.launcher.ui
++
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.platform.LocalContext
++import com.droiddeck.launcher.input.ControllerGyro
++
++@Composable
++internal fun ControllerGyroRows(host: MenuHost) {
++    val context = LocalContext.current
++    var source by remember { mutableStateOf(ControllerGyro.source(context)) }
++    var layout by remember { mutableStateOf(ControllerGyro.layout(context)) }
++    val found = remember { ControllerGyro.describe() }
++    val status = if (found.isEmpty()) "No connected controller reports a gyro to Android." else "Controllers with a gyro: " + found.joinToString(", ")
++    ChoiceRow(host, "controller-gyro-source", "Gyro source", "Where the pad's motion comes from. Auto uses player 1's controller when it has a gyro, otherwise the handheld. $status",
++        listOf(
++            ControllerGyro.Source.AUTO to "Auto",
++            ControllerGyro.Source.CONTROLLER to "Controller",
++            ControllerGyro.Source.HANDHELD to "Handheld",
++        ), source) { ControllerGyro.setSource(context, it); source = it }
++    ChoiceRow(host, "controller-gyro-axes", "Controller gyro axes", "Auto picks Nintendo axes for Nintendo-mode controllers and PlayStation axes for the rest.",
++        listOf(
++            ControllerGyro.Layout.AUTO to "Auto",
++            ControllerGyro.Layout.PLAYSTATION to "PlayStation",
++            ControllerGyro.Layout.NINTENDO to "Nintendo",
++        ), layout, enabled = source != ControllerGyro.Source.HANDHELD) { ControllerGyro.setLayout(context, it); layout = it }
++}
+diff --git a/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt b/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
+index bbc5fc5..f82c197 100644
+--- a/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
++++ b/app/src/main/java/com/droiddeck/launcher/ui/InputSettingsPage.kt
+@@ -263,6 +263,7 @@ private fun InputSettingsContent(onBack: () -> Unit, onChanged: () -> Unit, embe
+                     SettingsGroup(stringResource(R.string.input_device_settings)) {
+                         ToggleRow(host, "controller-rumble", stringResource(R.string.ctrl_rumble), null, controller.rumble) { ControllerPrefs.setRumble(context, it); onChanged() }
+                         ChoiceRow(host, "controller-dead-zone", stringResource(R.string.ctrl_dead_zone), null, ControllerPrefs.deadZones.map { it to stringResource(R.string.ctrl_percent, it) }, controller.deadZone) { ControllerPrefs.setDeadZone(context, it); onChanged() }
++                        ControllerGyroRows(host)
+                         ToggleRow(host, "controller-joycon-vr", stringResource(R.string.ctrl_joycon_vr), stringResource(R.string.ctrl_joycon_vr_hint), controller.joyConVr) { ControllerPrefs.setJoyConVr(context, it); onChanged() }
+                     }
+                     SettingsGroup(stringResource(R.string.shortcuts_title)) { PhysicalShortcutRows() }

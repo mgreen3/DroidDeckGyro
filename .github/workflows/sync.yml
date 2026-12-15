@@ -1,0 +1,158 @@
+# Puts a DroidDeck release plus gyro/gyro.patch on the `gyro` branch and starts upstream's own Build APK there.
+# Runs daily and builds only when DroidDeck has a new release or the patch changed. "Run workflow" can pick any
+# upstream tag or branch (e.g. 0.8.0085 or main) and force a build.
+#
+# Needs the repo secret SYNC_PAT: a fine-grained token for this repository with Contents, Workflows and Actions set to
+# read and write. GitHub's built-in token can't push the .github/workflows files that DroidDeck's tree contains.
+name: Sync DroidDeck + gyro patch
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: DroidDeck tag or branch to build (empty = newest stable release)
+        default: ''
+      build:
+        description: Build even if nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+env:
+  BUILD_BRANCH: gyro
+  UPSTREAM: https://github.com/Droid-Deck/DroidDeck
+  # Workflows the build branch keeps: Build APK and the ones it calls. The rest would start on every sync push.
+  KEEP_WORKFLOWS: build.yml pick-runner.yml sign.yml scan.yml publish-packs.yml update-catalog.yml
+
+concurrency:
+  group: gyro-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check the SYNC_PAT token
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Add a SYNC_PAT secret (Settings > Secrets and variables > Actions). See README.md."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY" --jq .permissions.push 2>/dev/null | grep -qx true \
+            || { echo "::error::GitHub rejects SYNC_PAT or it can't push here: it may have expired. Make a new one (README.md)."; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          path: tooling
+
+      - name: Pick the DroidDeck version
+        env:
+          WANTED: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          ref="$WANTED"
+          if [ -z "$ref" ]; then
+            ref=$(git ls-remote --tags "$UPSTREAM" | awk '{print $2}' | sed -n 's#^refs/tags/\([0-9][0-9]*\.[0-9][0-9]*\(\.[0-9][0-9]*\)*\)$#\1#p' | sort -V | tail -1)
+          fi
+          [ -n "$ref" ] || { echo "::error::no DroidDeck release found"; exit 1; }
+          git clone -q --depth 1 --branch "$ref" "$UPSTREAM" up
+          sha=$(git -C up rev-parse HEAD)
+          patch_sum=$(sha256sum tooling/gyro/gyro.patch | cut -c1-12)
+          echo "REF=$ref" >> "$GITHUB_ENV"
+          echo "UP_SHA=$sha" >> "$GITHUB_ENV"
+          echo "MARKER=$ref ${sha:0:12} patch $patch_sum" >> "$GITHUB_ENV"
+          git -C up ls-files -s | awk '$1 == "160000"' > /tmp/gitlinks
+          echo "DroidDeck $ref at ${sha:0:12}"
+
+      - name: Skip if already built
+        id: current
+        if: ${{ !inputs.build }}
+        run: |
+          set -euo pipefail
+          built=$(git ls-remote --exit-code --heads "https://github.com/$GITHUB_REPOSITORY" "$BUILD_BRANCH" >/dev/null \
+            && curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$BUILD_BRANCH/.gyro-build" || true)
+          if [ "$built" = "$MARKER" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already built: $MARKER"
+          fi
+
+      - name: Apply the gyro patch
+        id: patch
+        if: steps.current.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cd up
+          if ! git apply --whitespace=nowarn ../tooling/gyro/gyro.patch 2> /tmp/apply.log; then
+            cat /tmp/apply.log
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          cd .github/workflows
+          for f in *; do
+            case " $KEEP_WORKFLOWS " in *" $f "*) ;; *) rm -f "$f" ;; esac
+          done
+
+      - name: Report a patch that no longer applies
+        if: failure() && steps.patch.outputs.failed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="Gyro patch does not apply to DroidDeck $REF"
+          body=$(printf 'The sync could not apply `gyro/gyro.patch` to DroidDeck %s (%s).\n\n```\n%s\n```\n\nRun: %s' \
+            "$REF" "${UP_SHA:0:12}" "$(cat /tmp/apply.log)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+
+      - name: Commit to the build branch
+        id: commit
+        if: steps.current.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout --depth 1 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" build 2>/dev/null
+          cd build
+          if git ls-remote --exit-code --heads origin "$BUILD_BRANCH" >/dev/null; then
+            git fetch -q --depth 1 origin "$BUILD_BRANCH"
+            git checkout -q -B "$BUILD_BRANCH" FETCH_HEAD
+          else
+            git checkout -q --orphan "$BUILD_BRANCH"
+            git rm -rfq . 2>/dev/null || true
+          fi
+          rsync -a --delete --exclude '.git' ../up/ ./
+          echo "$MARKER" > .gyro-build
+          git add -A
+          while IFS=$'\t' read -r meta path; do
+            [ -n "$path" ] || continue
+            git update-index --add --cacheinfo "160000,$(awk '{print $2}' <<<"$meta"),$path"
+          done < /tmp/gitlinks
+          if git diff --cached --quiet; then
+            echo "The build branch already has this tree."
+          else
+            # DroidDeck's build rejects bot-looking commit authors, so the commit carries the repository owner's identity.
+            git -c user.name="$OWNER" -c user.email="$OWNER_ID+$OWNER@users.noreply.github.com" \
+              commit -q -m "DroidDeck $REF + controller gyro" -m "Upstream ${UP_SHA:0:12}, $MARKER"
+            git push -q origin "HEAD:$BUILD_BRANCH"
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start Build APK on the build branch
+        if: steps.commit.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$BUILD_BRANCH"

@@ -1,0 +1,98 @@
+# Each successful Build APK run on the `gyro` branch becomes a GitHub Release with the APK, so it can be installed
+# from the Releases page (or tracked with Obtainium) instead of an Actions artifact that expires.
+name: Publish release
+
+on:
+  workflow_run:
+    workflows: ["Build APK"]
+    types: [completed]
+    branches: [gyro]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build APK run to publish (empty = newest successful one)
+        default: ''
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  BUILD_BRANCH: gyro
+  KEEP: 10
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Which build
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: |
+          set -euo pipefail
+          run="$RUN_ID"
+          if [ -z "$run" ]; then
+            run=$(gh run list --workflow build.yml --branch "$BUILD_BRANCH" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          fi
+          [ -n "$run" ] || { echo "::error::no successful Build APK run on $BUILD_BRANCH"; exit 1; }
+          read -r number sha < <(gh run view "$run" --json number,headSha --jq '"\(.number) \(.headSha)"')
+          marker=$(gh api "repos/$GH_REPO/contents/.gyro-build?ref=$sha" --jq .content | base64 -d)
+          version=$(cut -d' ' -f1 <<<"$marker")
+          {
+            echo "RUN=$run"
+            echo "SHA=$sha"
+            echo "VERSION=$version"
+            echo "MARKER=$marker"
+            echo "TAG=gyro-$version-b$number"
+          } >> "$GITHUB_ENV"
+
+      - name: Already published?
+        id: exists
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG is published already."
+          fi
+
+      - name: Download the APK
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          gh run download "$RUN" -n droiddeck-apk -D apk
+          apk=$(find apk -name '*.apk' | head -1)
+          [ -n "$apk" ] || { echo "::error::the droiddeck-apk artifact has no APK"; exit 1; }
+          cp "$apk" "DroidDeckGyro-$VERSION.apk"
+
+      - name: Publish
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sum=$(sha256sum "DroidDeckGyro-$VERSION.apk" | cut -d' ' -f1)
+          {
+            echo "DroidDeck $VERSION with controller gyro ($MARKER)."
+            echo
+            echo "Signed with DroidDeck's public test key, so it installs over another test-key build of DroidDeck with data kept."
+            echo "Settings: Controller > Device settings > Gyro source and Controller gyro axes."
+            echo
+            echo "SHA-256: \`$sum\`"
+            echo
+            echo "Built by [Build APK run $RUN](https://github.com/$GH_REPO/actions/runs/$RUN) from \`${SHA:0:7}\`."
+          } > notes.md
+          gh release create "$TAG" "DroidDeckGyro-$VERSION.apk" --target "$SHA" \
+            --title "DroidDeck Gyro $VERSION (${TAG##*-})" --notes-file notes.md --latest
+
+      - name: Keep the newest releases
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          gh release list --limit 200 --json tagName,createdAt \
+            --jq 'map(select(.tagName | startswith("gyro-"))) | sort_by(.createdAt) | reverse | .[(env.KEEP | tonumber):] | .[].tagName' |
+          while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
