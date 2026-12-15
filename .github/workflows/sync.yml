@@ -102,6 +102,7 @@ jobs:
 
       - name: Report a patch that no longer applies
         if: failure() && steps.patch.outputs.failed == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
