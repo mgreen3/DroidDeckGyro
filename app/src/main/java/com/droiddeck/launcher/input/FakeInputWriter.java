@@ -563,6 +563,12 @@ public class FakeInputWriter {
             ByteBuffer ring = ringSlot.data;
             if (ring == null) return;
             nativeStoreFence();
+            if (ring.getInt(PAD_TYPE_OFFSET) != (PAD_TYPE_SET | type)) {
+                // Only the Deck and Steam Controller protocols set an IMU mode, so a mode left by one would
+                // otherwise keep motion off after a switch to a DualShock 4 or DualSense.
+                ring.putInt(IMU_MODE_OFFSET, 0);
+                ring.putInt(REMOTE_IMU_MODE_OFFSET, 0);
+            }
             ring.putInt(PAD_TYPE_OFFSET, PAD_TYPE_SET | type);
         }
     }
