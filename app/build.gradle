@@ -208,6 +208,7 @@ android {
             }
         }
         release {
+            applicationIdSuffix '.gyro'
             minifyEnabled false
             signingConfig signingConfigs.testkey
         }
