@@ -29,6 +29,9 @@ env:
   UPSTREAM: https://github.com/Droid-Deck/DroidDeck
   # Workflows the build branch keeps: Build APK and the ones it calls. The rest would start on every sync push.
   KEEP_WORKFLOWS: build.yml pick-runner.yml sign.yml scan.yml publish-packs.yml update-catalog.yml
+  # Builds install as their own app ("DroidDeck Gyro") next to official DroidDeck. Set the repository variable
+  # GYRO_APP_ID_SUFFIX to "none" to build with DroidDeck's own app ID instead (then it replaces a test-key install).
+  APP_ID_SUFFIX: ${{ vars.GYRO_APP_ID_SUFFIX || '.gyro' }}
 
 concurrency:
   group: gyro-sync
@@ -68,7 +71,7 @@ jobs:
           patch_sum=$(sha256sum tooling/gyro/gyro.patch | cut -c1-12)
           echo "REF=$ref" >> "$GITHUB_ENV"
           echo "UP_SHA=$sha" >> "$GITHUB_ENV"
-          echo "MARKER=$ref ${sha:0:12} patch $patch_sum" >> "$GITHUB_ENV"
+          echo "MARKER=$ref ${sha:0:12} patch $patch_sum id $APP_ID_SUFFIX" >> "$GITHUB_ENV"
           git -C up ls-files -s | awk '$1 == "160000"' > /tmp/gitlinks
           echo "DroidDeck $ref at ${sha:0:12}"
 
@@ -94,6 +97,30 @@ jobs:
             cat /tmp/apply.log
             echo "failed=true" >> "$GITHUB_OUTPUT"
             exit 1
+          fi
+          if [ "$APP_ID_SUFFIX" != none ]; then
+            python3 - "$APP_ID_SUFFIX" <<'PY'
+          import pathlib, re, sys
+          suffix = sys.argv[1]
+          gradle = pathlib.Path("app/build.gradle")
+          text = gradle.read_text()
+          anchor = re.search(r"(\n(\s*)release \{\n)", text[text.index("buildTypes {"):])
+          if not anchor:
+              sys.exit("app/build.gradle: no release build type to give an app ID suffix")
+          at = text.index("buildTypes {") + anchor.end()
+          indent = anchor.group(2) + "    "
+          gradle.write_text(text[:at] + f"{indent}applicationIdSuffix '{suffix}'\n" + text[at:])
+          names = 0
+          for strings in pathlib.Path("app/src/main/res").glob("values*/strings.xml"):
+              body = strings.read_text()
+              new, n = re.subn(r'(<string name="app_name"[^>]*>)[^<]*(</string>)', r"\1DroidDeck Gyro\2", body)
+              if n:
+                  strings.write_text(new)
+                  names += n
+          if not names:
+              sys.exit("no app_name string to rename")
+          print(f"app ID suffix {suffix}, app name renamed in {names} string files")
+          PY
           fi
           cd .github/workflows
           for f in *; do

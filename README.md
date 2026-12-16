@@ -22,9 +22,13 @@ The built-in controller mode must be Steam Deck, Steam Controller, DualShock 4 o
 
 ## Installing
 
-Download the APK from [Releases](../../releases). It is signed with DroidDeck's public test key, like other unofficial
-DroidDeck builds, so it updates an earlier build from here (or another test-key build) in place. An official DroidDeck
-build can be installed over it later with data kept.
+Download the APK from [Releases](../../releases). It installs as its own app, **DroidDeck Gyro**
+(`com.droiddeck.launcher.gyro`), next to official DroidDeck, with its own runtime, Steam sign-in and games. Each new
+build updates it in place.
+
+To build with DroidDeck's own app ID instead, set the repository variable `GYRO_APP_ID_SUFFIX` to `none`. Such builds
+are signed with DroidDeck's public test key, so they replace another test-key install (SDL3DroidDeck, for example) with
+data kept, but Android refuses them over an official DroidDeck.
 
 ## How the builds are made
 

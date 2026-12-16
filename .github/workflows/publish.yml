@@ -95,7 +95,12 @@ jobs:
           {
             echo "DroidDeck $VERSION with controller gyro ($MARKER)."
             echo
-            echo "Signed with DroidDeck's public test key, so it installs over another test-key build of DroidDeck with data kept."
+            suffix=$(sed -n 's/.* id \([^ ]*\)$/\1/p' <<<"$MARKER")
+            if [ -n "$suffix" ] && [ "$suffix" != none ]; then
+              echo "Installs as its own app, **DroidDeck Gyro** (\`com.droiddeck.launcher$suffix\`), next to official DroidDeck, and updates earlier DroidDeck Gyro builds in place."
+            else
+              echo "Uses DroidDeck's own app ID and public test key: it installs over another test-key build of DroidDeck with data kept, but not over an official one."
+            fi
             echo "Settings: Controller > Device settings > Gyro source and Controller gyro axes."
             echo
             if [ "$CONCLUSION" != success ]; then
